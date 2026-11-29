@@ -83,10 +83,22 @@ No hard-coded RVAs. Two independent anchors must agree:
    (`cmp byte [rdi+266h],0 / jne` twice), then walk backwards to the nearest
    function prologue.
 
-Both land on RVA `0x1B4530` on 2.1.25, with anchor 2 at `+0xDE`.
+Both land on RVA `0x1B4570` on the current 2.1.25 build, with anchor 2 at `+0xDE`.
 
-Each flag writer has its own 15-byte signature. If any site is missing or
-matches more than once the tool **refuses to write**.
+The five flag writers are located **structurally**, not by a frozen signature.
+Every `mov byte [reg+disp32], imm8` targeting `266h`/`267h` is enumerated, then
+attributed to a function via the `factorio.pdb` that ships next to the binary
+(through `dbghelp.dll`). A candidate is accepted only if the owning function
+matches and the offset inside it is within `±0x20` of the recorded value.
+
+That distinction turned out to matter. The 2026-11-29 build recompiled
+`CommandProcessor::editor` and changed the short-`jmp` displacement right before
+its store, which broke the old 15-byte signature. The previous code then
+reported that site as "already patched" and silently left one flag writer at
+`1`. The structural locator finds all five regardless of surrounding code.
+
+If the PDB is missing, or any site cannot be resolved, the tool **refuses to
+write**.
 
 ## Verified
 
@@ -107,6 +119,23 @@ steam)** with a headless server + RCON against a copy of a genuine save
 | `setStat` / `unlockAchievement` gated? | **no** (disassembled) |
 | Steam overwrote `achievements.dat` during the run? | yes, file written |
 | **achievement toast while cheating (real client, real install)** | **confirmed** |
+
+### After the 2026-11-29 Steam update
+
+The binary was replaced by Steam (size `49770448 → 49763280`). Re-running the
+tool on the new build:
+
+| Test | Result |
+| --- | --- |
+| signatures still resolve | yes — `allowed()` moved `0x1B4530 → 0x1B4570` |
+| all five flag writers located | yes, offset drift `0` |
+| patched + `/c` cheats on a real save | save flag **stays `0x00`** |
+| cheats applied | `infinity-chest` `→ 13`, `cheat_mode` `true` |
+| binary still starts | yes (`2.1.25 build 88022`) |
+
+The stale `.bak` from the previous build was detected and renamed to
+`.bak.stale-<timestamp>` rather than being reused, so `--restore` can never
+silently roll the game back to an older version.
 
 ### End-to-end confirmation
 

@@ -46,6 +46,7 @@ recognised as a supported build. There is no force flag.
 """
 
 import argparse
+import datetime
 import shutil
 import struct
 import sys
@@ -78,25 +79,145 @@ PROLOGUE = bytes.fromhex("48895C240848896C24104889742418574883EC20")
 EXPECTED_DELTA = 0xDE      # entry -> gate pair, 2.1.25
 MAX_BACKSCAN = 0x400
 
-# --- Map dirty-flag writers: 15-byte unique signatures ---------------------
-# each ends with `C6 /0 <disp32> 01`; the trailing 01 is flipped to 00.
+# --- Map dirty-flag writers -------------------------------------------------
+# Located structurally rather than by a frozen byte signature.
+#
+# A signature that includes the bytes *preceding* the store is fragile: the
+# short `jmp` displacement immediately before CommandProcessor::editor's store
+# changed from 0x1a/0x17 to 0x01 in the 2026-11-29 build, so the old 15-byte
+# signature matched nothing -- and the previous code then mis-reported the site
+# as "already patched", silently leaving one flag writer at 1.
+#
+# Instead we enumerate every `mov byte [reg+disp32], imm8` that targets 266h or
+# 267h, attribute it to a function, and accept it only if the owner matches and
+# the offset inside that function is close to the recorded one.
+
+# (function, recorded offset within function, flag offset, description)
 FLAG_SITES = [
-    ("CommandProcessor::cheat            +0x851  [Map+266h]",
-     "8201EB1A498B4608C6806602000001"),
-    ("CommandProcessor::doExecuteCommand +0xB64  [Map+266h]",
-     "00000F8481010000C6806602000001"),
-    ("CommandProcessor::editor           +0x772  [Map+267h]",
-     "8201EB17498B4708C6806702000001"),
-    ("InputActionHandler::playerJoinGame +0x98E  [Map+267h]",
-     "26670500488B4610C6806702000001"),
-    ("LuaPlayer::luaSetController        +0x17B  [Map+267h]",
-     "0000740B488B4138C6806702000001"),
+    ("CommandProcessor::cheat",             0x851, 0x266, "[Map+266h] cheat flag"),
+    ("CommandProcessor::doExecuteCommand",  0xB64, 0x266, "[Map+266h] command flag"),
+    ("CommandProcessor::editor",            0x772, 0x267, "[Map+267h] editor flag"),
+    ("InputActionHandler::playerJoinGame",  0x98E, 0x267, "[Map+267h] join flag"),
+    ("LuaPlayer::luaSetController",        0x17B, 0x267, "[Map+267h] controller flag"),
 ]
+
+# How far the store may drift inside its function and still be accepted.
+FLAG_OFFSET_TOLERANCE = 0x20
 
 # --- optional: 50% playtime banner ----------------------------------------
 # AchievementGui::updateInGameLongEnoughLabel+0x52: 72 2F  (jb +0x2f)
 # -> eb 2f would force it; we instead skip the banner branch entirely.
 SIG_BANNER = bytes.fromhex("488B88B001000048D1E9483BD1743172 2F".replace(" ", ""))
+
+
+# ---------------------------------------------------------------------------
+# Symbol lookup via dbghelp + the factorio.pdb Wube ships next to the binary.
+#
+# Used only to attribute a candidate store instruction to a function, so that
+# the right site is chosen without depending on the bytes that precede it.
+# If the PDB is missing the tool reports that and stops; it never falls back to
+# guessing which function a store belongs to.
+# ---------------------------------------------------------------------------
+class Symbols:
+    def __init__(self, binary: Path, image_base: int, image_size: int):
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        self._MAX = 4096
+        self._loaded = False
+
+        MAX = self._MAX
+
+        class SYMBOL_INFO(ctypes.Structure):
+            _fields_ = [
+                ("SizeOfStruct", wintypes.ULONG), ("TypeIndex", wintypes.ULONG),
+                ("Reserved", ctypes.c_ulonglong * 2), ("Index", wintypes.ULONG),
+                ("Size", wintypes.ULONG), ("ModBase", ctypes.c_ulonglong),
+                ("Flags", wintypes.ULONG), ("Value", ctypes.c_ulonglong),
+                ("Address", ctypes.c_ulonglong), ("Register", wintypes.ULONG),
+                ("Scope", wintypes.ULONG), ("Tag", wintypes.ULONG),
+                ("NameLen", wintypes.ULONG), ("MaxNameLen", wintypes.ULONG),
+                ("Name", ctypes.c_char * MAX),
+            ]
+
+        self._SI = SYMBOL_INFO
+        self._dbghelp = ctypes.WinDLL("dbghelp.dll")
+        self._kernel32 = ctypes.WinDLL("kernel32.dll")
+
+        k, d = self._kernel32, self._dbghelp
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                  ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                  wintypes.HANDLE]
+        d.SymInitialize.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.BOOL]
+        d.SymInitialize.restype = wintypes.BOOL
+        d.SymLoadModuleEx.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.LPCSTR,
+                                      wintypes.LPCSTR, ctypes.c_ulonglong,
+                                      wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        d.SymLoadModuleEx.restype = ctypes.c_ulonglong
+        d.SymFromAddr.argtypes = [wintypes.HANDLE, ctypes.c_ulonglong,
+                                  ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_void_p]
+        d.SymFromAddr.restype = wintypes.BOOL
+        d.SymUnloadModule.argtypes = [wintypes.HANDLE, ctypes.c_ulonglong]
+        d.SymCleanup.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        self._hproc = k.GetCurrentProcess()
+        if not d.SymInitialize(self._hproc, None, False):
+            raise RuntimeError("SymInitialize failed (dbghelp unavailable)")
+
+        self._hfile = k.CreateFileW(str(binary), 0x80000000, 1, None, 3, 0x80, None)
+        if self._hfile == wintypes.HANDLE(-1).value:
+            raise RuntimeError(f"could not open {binary} for symbol loading")
+        base = d.SymLoadModuleEx(self._hproc, self._hfile, str(binary).encode(),
+                                 None, image_base, image_size, None, 0)
+        if not base:
+            raise RuntimeError(
+                "could not load symbols — factorio.pdb missing or mismatched. "
+                "Refusing to guess which function a flag store belongs to.")
+        self._base = image_base
+        self._loaded = True
+
+    def owner(self, rva: int):
+        ctypes = self._ctypes
+        si = self._SI()
+        si.SizeOfStruct = 88
+        si.MaxNameLen = self._MAX
+        disp = ctypes.c_ulonglong(0)
+        if not self._dbghelp.SymFromAddr(self._hproc, self._base + rva,
+                                         ctypes.byref(disp), ctypes.byref(si)):
+            return None, None
+        name = si.Name[:si.NameLen].decode("utf-8", "replace")
+        # Symbol names can carry an offset suffix; strip it if present.
+        if "+" in name:
+            name = name.split("+", 1)[0]
+        return name, (disp.value if disp.value != 0 else 0)
+
+    def close(self):
+        """Release the symbol handler and the file handle dbghelp keeps open.
+
+        Without this, a subsequent open(..., 'r+b') on the same binary fails
+        with PermissionError because dbghelp still holds a read handle.
+        """
+        if not getattr(self, "_loaded", False):
+            return
+        self._loaded = False
+        try:
+            self._dbghelp.SymUnloadModule(self._hproc, self._base)
+        except Exception:
+            pass
+        try:
+            self._dbghelp.SymCleanup(self._hproc)
+        except Exception:
+            pass
+        try:
+            self._kernel32.CloseHandle(self._hfile)
+        except Exception:
+            pass
+        self._hfile = None
 
 
 class Patcher:
@@ -123,6 +244,7 @@ class Patcher:
         if magic != 0x20B:
             raise RuntimeError(f"not PE32+ (magic 0x{magic:x}); need 64-bit Factorio")
         self.image_base, = struct.unpack_from("<Q", d, opt + 24)
+        self.image_size, = struct.unpack_from("<I", d, opt + 56)
         out = []
         o = opt + optsz
         for i in range(nsec):
@@ -183,27 +305,108 @@ class Patcher:
         return entry_rva, gate_rva
 
     # -- locate flag writers ----------------------------------------------
+    def _candidate_flag_writes(self):
+        """Every `mov byte [reg+disp32], imm8` targeting 266h or 267h.
+
+        Only the instruction itself is matched, so compiler reordering of the
+        surrounding code cannot break the search.
+        """
+        out = []
+        r = self.region_data
+        for flag in (0x266, 0x267):
+            tail = flag.to_bytes(4, "little")
+            for modrm in range(0x80, 0x88):
+                pat = bytes([0xC6, modrm]) + tail
+                i = 0
+                while True:
+                    j = r.find(pat, i)
+                    if j < 0:
+                        break
+                    i = j + 1
+                    if j + 6 >= len(r):
+                        continue
+                    out.append({
+                        "off_in_text": j,
+                        "rva": self.text["va"] + j,
+                        "flag": flag,
+                        "value": r[j + 6],
+                    })
+        return out
+
     def locate_flag_sites(self):
-        found = []
-        for label, hexsig in FLAG_SITES:
-            sig = bytes.fromhex(hexsig)
-            hits = self.find_all(sig)
-            if len(hits) > 1:
-                raise RuntimeError(
-                    f"signature for {label} matched {len(hits)} times — ambiguous")
-            if not hits:
-                found.append((label, None, "already patched"))
-                continue
-            off_in_text = hits[0]
-            # imm8 is the last byte of the signature
-            assert self.region_data[off_in_text:off_in_text + len(sig)] == sig
-            found.append((label, self.text["ro"] + off_in_text + len(sig) - 1, "todo"))
-        return found
+        """Resolve each recorded site to a concrete file offset.
+
+        Sites that cannot be resolved are reported as missing, never silently
+        treated as already patched.
+        """
+        if getattr(self, "_symbols", None) is None:
+            size_of_image = self.image_size
+            self._symbols = Symbols(self.path, self.image_base, size_of_image)
+        self.owner_of_rva = self._symbols.owner
+
+        cands = self._candidate_flag_writes()
+        resolved = []
+
+        for fn_name, want_off, flag, desc in FLAG_SITES:
+            hit = None
+            for c in cands:
+                if c["flag"] != flag:
+                    continue
+                owner, disp = self.owner_of_rva(c["rva"])
+                if owner is None:
+                    continue
+                if owner != fn_name:
+                    continue
+                if abs(disp - want_off) > FLAG_OFFSET_TOLERANCE:
+                    continue
+                hit = dict(c, owner=owner, disp=disp, desc=desc)
+                break
+            resolved.append(hit)
+
+        missing = [(FLAG_SITES[i][0], FLAG_SITES[i][3])
+                   for i, h in enumerate(resolved) if h is None]
+
+        # Drop the symbol handler so its read handle on the binary is released
+        # before the caller tries to open the file for writing.
+        try:
+            self._symbols.close()
+        finally:
+            self._symbols = None
+
+        return resolved, missing
 
     # -- optional banner ---------------------------------------------------
     def locate_banner(self):
         hits = self.find_all(SIG_BANNER)
         return hits
+
+
+def _is_pristine_variant(bak_data: bytes, current: "Patcher") -> bool:
+    """True if `bak_data` looks like the same build as `current`, unpatched.
+
+    A previous run's backup is the current binary with the six edits applied, so
+    comparing the bytes at the patch sites is enough to tell "same build, already
+    patched" from "a completely different Factorio version".
+    """
+    if len(bak_data) != len(current.data):
+        return False
+    try:
+        entry_rva, _ = current.locate_allowed()
+    except RuntimeError:
+        return False
+    off = current.rva2off(entry_rva)
+    if off is None:
+        return False
+    # allow either the pristine prologue or an already-patched stub
+    head = bak_data[off:off + 3]
+    if head not in (RETURN_TRUE, SIG_ALLOWED[:3], PROLOGUE[:3]):
+        return False
+    # the six edited bytes must agree with what we are about to change
+    for hit in current._candidate_flag_writes():
+        site = current.text["ro"] + hit["off_in_text"] + 6
+        if bak_data[site] not in (0x00, 0x01):
+            return False
+    return True
 
 
 def describe(p: Patcher):
@@ -224,19 +427,28 @@ def describe(p: Patcher):
     print(f"allowed()     : {cur.hex(' ')}  [{state}]")
 
     print("\nMap dirty-flag writers (want 01 -> 00):")
-    for label, site_off, note in p.locate_flag_sites():
-        if site_off is None:
-            print(f"  {label}  already 0")
-        else:
-            val = p.data[site_off]
-            print(f"  {label}  value=0x{val:02x}"
-                  f"{'  (already 0)' if val == 0 else '  (would patch)'}")
+    resolved, missing = p.locate_flag_sites()
+    for fn_name, want_off, flag, desc in FLAG_SITES:
+        hit = next((h for h in resolved if h and h["owner"] == fn_name), None)
+        if hit is None:
+            print(f"  {fn_name:36s} +0x{want_off:<4x} {desc}  NOT LOCATED")
+            continue
+        val = hit["value"]
+        drift = hit["disp"] - want_off
+        d = f" drift{drift:+d}" if drift else ""
+        print(f"  {fn_name:36s} +0x{hit['disp']:<4x} {desc}  value=0x{val:02x}"
+              f"{'  (already 0)' if val == 0 else '  (would patch)'}{d}")
+
+    if missing:
+        print("\n  MISSING SITES — this build cannot be patched safely:")
+        for fn_name, desc in missing:
+            print(f"    {fn_name}  {desc}")
 
     print("\nplaytime banner:")
     b = p.locate_banner()
     print(f"  signature matches: {len(b)}")
 
-    return state
+    return state, missing
 
 
 def main():
@@ -262,13 +474,17 @@ def main():
 
     p = Patcher(binary)
     try:
-        state = describe(p)
-        flag_sites = p.locate_flag_sites()
+        state, missing = describe(p)
+        resolved, _ = p.locate_flag_sites()
     except RuntimeError as ex:
         sys.exit(f"[!] {ex}")
 
     if a.status:
         return
+
+    if missing:
+        print()
+        sys.exit("[!] refusing to patch: not every flag-writer site was located.")
 
     edits = []
     entry_rva, _ = p.locate_allowed()
@@ -277,9 +493,11 @@ def main():
     if state.startswith("UNKNOWN"):
         sys.exit("\n[!] allowed() entry looks unexpected; refusing to patch")
 
-    for label, site_off, note in flag_sites:
-        if site_off is None:
+    for hit in resolved:
+        if hit is None:
             continue
+        site_off = p.rva2off(hit["rva"]) + 6
+        label = f"{hit['owner']} +0x{hit['disp']:x} {hit['desc']}"
         val = p.data[site_off]
         if val == 0x01:
             edits.append((site_off, b"\x00", f"{label}: 01 -> 00"))
@@ -296,26 +514,50 @@ def main():
         print(f"  0x{off:x}: {old.hex(' ')} -> {new.hex(' ')}   {what}")
     print(f"\nbackup: {bak}")
 
+    # The backup must represent *this* build. Steam replaces the binary on
+    # every update, so a stale .bak would restore an older game build.
+    if bak.exists():
+        bak_data = bak.read_bytes()
+        same_build = (bak_data == p.data) or _is_pristine_variant(bak_data, p)
+        if not same_build:
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            stale = bak.with_suffix(bak.suffix + f".stale-{stamp}")
+            print(f"existing backup is from a different build — keeping it as")
+            print(f"  {stale.name}")
+            bak.rename(stale)
+            bak_exists_same = False
+        else:
+            bak_exists_same = True
+    else:
+        bak_exists_same = False
+
     if a.dry_run:
         print("\n--dry-run: nothing written.")
         return
 
-    if not bak.exists():
+    if not bak_exists_same:
         shutil.copy2(binary, bak)
-        print("backup created")
+        print("backup created from the current build")
     else:
-        print("backup exists, left alone")
+        print("backup already matches this build, left alone")
 
-    with binary.open("r+b") as f:
-        for off, new, _ in edits:
-            f.seek(off)
-            f.write(new)
+    try:
+        with binary.open("r+b") as f:
+            for off, new, _ in edits:
+                f.seek(off)
+                f.write(new)
+    except PermissionError:
+        sys.exit(
+            "\n[!] permission denied writing the binary.\n"
+            "    Factorio lives under Program Files, so this needs an elevated\n"
+            "    shell: right-click PowerShell/Terminal -> 'Run as administrator',\n"
+            "    then re-run the same command.")
 
     print(f"\napplied {len(edits)} edit(s).")
     after = Patcher(binary)
-    st = describe(after)
+    st, st_missing = describe(after)
     print(f"\nverify: allowed() = {st}")
-    if st != "PATCHED":
+    if st != "PATCHED" or st_missing:
         sys.exit("[!] verification failed")
 
 
