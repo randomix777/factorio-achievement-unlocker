@@ -90,8 +90,12 @@ matches more than once the tool **refuses to write**.
 
 ## Verified
 
-Against Factorio **2.1.25 (build 88022, win64, steam)**, headless server + RCON,
-using a copy of a genuine 2.1.25 save (`2026.zip`, 5 MB, 5 level.dat chunks):
+**Confirmed working in the real game**: with the patch applied to a real Steam
+installation, cheats active, achievements still unlocked and the toast fired.
+
+Automated checks below were run on Factorio **2.1.25 (build 88022, win64,
+steam)** with a headless server + RCON against a copy of a genuine save
+(5 MB, 5 level.dat chunks):
 
 | Test | Result |
 | --- | --- |
@@ -102,24 +106,22 @@ using a copy of a genuine 2.1.25 save (`2026.zip`, 5 MB, 5 level.dat chunks):
 | research actually applied | all technologies researched |
 | `setStat` / `unlockAchievement` gated? | **no** (disassembled) |
 | Steam overwrote `achievements.dat` during the run? | yes, file written |
+| **achievement toast while cheating (real client, real install)** | **confirmed** |
 
-### What is still NOT verified
+### End-to-end confirmation
 
-- **No achievement was actually observed being granted end to end.** The save's
-  `AchievementStats` table only holds state for already-earned entries; it did
-  not change in the test because the scripted actions did not trip a specific
-  achievement condition. Proving a new grant requires a graphical client where
-  you can see the achievement toast.
-- **The real game client was never launched patched.** Steam refuses to start
-  the game outside the client (`Steam requires game restart`), and the server
-  path cannot observe achievement toasts. So the patch is verified at the
-  level of *save state and disassembly*, not by watching a toast appear.
-- **Your live install was never touched.** All tests used throwaway copies.
+The last mile was verified by the user on the real Steam client with the real
+installation patched: with cheats active, achievements still unlocked and the
+toast appeared.
 
-If you want the last mile confirmed, patch your real `factorio.exe`, start
-Factorio through Steam, enable `cheat_mode`, then do something trivial that has
-an achievement attached (e.g. place a chest for `automate-this`, or hand-craft
-one item) and watch for the toast.
+This matches the static analysis — `AchievementStats::allowed()` is the only
+grant gate, and `SteamContext::setStat` / `SteamContext::unlockAchievement`
+contain no additional cheat check, so short-circuiting `allowed()` lets the
+grant reach Steam unchanged.
+
+What the automated tests additionally cover: the save is not marked as spoiled
+(flag stays `0x00`), which is the part that used to break achievements
+permanently even after the gate was bypassed.
 
 ## Limits
 

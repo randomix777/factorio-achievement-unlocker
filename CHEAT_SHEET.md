@@ -108,15 +108,28 @@
 ✅ 实测 `false → true`
 
 ### 直接塞物品
+
+⚠️ **参数是表，用花括号 `{}`，不是括号 `()`** —— 这是最常见的输错原因。
+
 ```lua
 /c game.player.insert{name="iron-plate", count=100}
 /c game.player.insert{name="infinity-chest", count=10}
 /c game.player.insert{name="electric-energy-interface"}
 /c game.player.insert{name="iron-plate", quality="legendary", count=100}
 ```
+
+| 写法 | 结果 |
+| --- | --- |
+| `infinity-chest` | ❌ 只是聊天消息 |
+| `/c infinity-chest` | ❌ 不是合法 Lua |
+| `/c game.player.insert("infinity-chest")` | ❌ 传了字符串 |
+| `/c game.player.insert{name="infinity-chest", count=10}` | ✅ |
+
 ✅ 全部实测。iron-plate 数量 `0 → 414`（含原有的），infinity-chest `0 → 10`
 
 上帝物品：`infinity-chest`、`infinity-pipe`、`electric-energy-interface`、`heat-interface`
+
+这些物品 `hidden = true`，不出现在制作菜单里，只能靠 `insert` 获得；拿到后可正常放置。
 
 ### 一套神装
 ```lua
@@ -647,6 +660,11 @@ game.write_file("recipes.lua", serpent.block(list) .. "\n", true)
 
 4. **`insert` 的数量是累加的**
    实测塞 100 个铁板后显示 414，因为背包里本来就有 314 个。不是 bug。
+
+5. **`insert` 的参数是表，用花括号 `{}` 不是 `()`**
+   `insert("infinity-chest")` 传的是字符串，会静默失败、不报错。
+   必须写 `insert{name="infinity-chest", count=10}`。
+   Factorio API 所有表参数都是这个规则。
 
 ---
 
