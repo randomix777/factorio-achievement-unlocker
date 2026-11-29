@@ -33,17 +33,34 @@ You rarely need both, but they are independent and both are included.
 
 ## Quick start (Windows)
 
+Fastest path is the one-click launcher. It finds your Factorio install, refuses
+to run while the game is open, requests elevation only when the folder needs it,
+and can be re-run after every Steam update:
+
+```powershell
+# double-click apply-patch.cmd, or from a terminal:
+.\apply-patch.cmd              # patch
+.\apply-patch.cmd --status     # report only
+.\apply-patch.cmd --restore    # undo
+```
+
+Prefer doing it explicitly? Both layers work on their own:
+
 ```powershell
 git clone https://github.com/randomix777/factorio-achievement-unlocker.git
 cd factorio-achievement-unlocker
 
-python windows\cheat_achievements.py --status   # inspect, writes nothing
-python windows\cheat_achievements.py            # apply (creates .bak)
-python windows\cheat_achievements.py --restore   # undo
+python windows\apply_patch.py --status        # auto-discovers the install
+python windows\apply_patch.py                 # applies (creates .bak)
+python windows\apply_patch.py --restore       # undo
+
+python windows\cheat_achievements.py --status # the patcher itself
+python windows\cheat_achievements.py
+python windows\cheat_achievements.py --restore
 ```
 
-Then launch Factorio through Steam as usual. That's it â€” cheat freely,
-achievements keep unlocking.
+Then launch Factorio through Steam as usual. Cheat freely; achievements keep
+unlocking.
 
 Already-spoiled save? Repair it separately:
 
@@ -55,10 +72,14 @@ python saves\fix_save.py "$env:APPDATA\Factorio\saves\MySave.zip"
 Custom install location:
 
 ```powershell
-python windows\cheat_achievements.py --binary "E:\Games\Factorio\bin\x64\factorio.exe"
+.\apply-patch.cmd --binary "E:\Games\Factorio\bin\x64\factorio.exe"
 ```
 
-If Steam's default path differs, the tool tells you; it never guesses silently.
+or set `FACTORIO_BIN` once. If the game can't be found the tool says so rather
+than guessing silently.
+
+> Close Factorio before patching — Windows locks the executable while it runs.
+> `apply_patch.py` checks this for you.
 
 ---
 
@@ -223,6 +244,7 @@ If anything goes wrong: Steam â†’ Factorio â†’ Properties â†’ Ins
 ## Repository layout
 
 ```
+windows/apply_patch.py           # one-shot helper: discovery, elevation, re-patch
 windows/cheat_achievements.py    # the working Windows patch (6 edits)
 windows/achievement_unlocker.py  # legacy scaffold - superseded, kept for history
 windows/_pe.py                   # minimal PE32+ parser
@@ -230,6 +252,7 @@ linux/achievement_unlocker.py    # symbol-based Linux patch (5 edits)
 linux/_elf.py                    # minimal ELF64 parser
 saves/fix_save.py                # clear the per-save "spoiled" flag
 saves/README.md                  # the on-disk flag format
+apply-patch.cmd                  # double-click entry point
 CHEAT_KEEP_ACHIEVEMENTS.md       # patch internals + verification detail
 CHEAT_SHEET.md                   # console cheat reference (verified on 2.1.25)
 docs/README.<lang>.md            # translations
